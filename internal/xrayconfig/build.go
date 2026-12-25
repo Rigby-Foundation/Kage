@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -15,6 +16,24 @@ import (
 	"github.com/Rigby-Foundation/Kage/internal/link"
 	"github.com/Rigby-Foundation/Kage/internal/models"
 )
+
+// ErrLocalConfig marks configuration, routing, geo, or DNS errors that are
+// independent of which server is chosen and will fail identically for every
+// candidate in a subscription.
+var ErrLocalConfig = errors.New("local configuration error")
+
+type localConfigError struct{ err error }
+
+func (e localConfigError) Error() string        { return e.err.Error() }
+func (e localConfigError) Unwrap() error        { return e.err }
+func (e localConfigError) Is(target error) bool { return target == ErrLocalConfig }
+
+func wrapLocalConfig(err error) error {
+	if err == nil || errors.Is(err, ErrLocalConfig) {
+		return err
+	}
+	return localConfigError{err: err}
+}
 
 const (
 	ExitTag      = "proxy"
@@ -59,7 +78,7 @@ func Build(request Request) (Result, error) {
 	settings := request.Settings
 	settings.Normalize()
 	if err := validateRoutingCapabilities(settings.RoutingRules); err != nil {
-		return Result{}, err
+		return Result{}, wrapLocalConfig(err)
 	}
 	request.Settings = settings
 	result := Result{ServerFor: map[string]string{}}
@@ -196,12 +215,12 @@ func Build(request Request) (Result, error) {
 	)
 	script, owners, err := buildRouting(request, servers, false)
 	if err != nil {
-		return result, err
+		return result, wrapLocalConfig(err)
 	}
 	result.Script, result.RuleOwners = script, owners
 	dns, err := buildDNS(request, domains)
 	if err != nil {
-		return result, err
+		return result, wrapLocalConfig(err)
 	}
 	config := map[string]any{"log": buildLog(settings), "inbounds": buildInbounds(settings, request.MixedPort, !request.DisableTUN, runtime.GOOS), "outbounds": outbounds, "dns": dns}
 	if len(selectors) > 1 {

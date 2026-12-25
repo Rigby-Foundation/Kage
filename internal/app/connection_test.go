@@ -5,53 +5,84 @@ import (
 	"testing"
 
 	"github.com/Rigby-Foundation/Kage/internal/models"
+	"github.com/Rigby-Foundation/Kage/internal/xrayconfig"
 )
 
 func TestLocalFailureStopsTheServerHunt(t *testing.T) {
 	cases := []struct {
-		err    string
+		err    error
 		reason string
 	}{
 		// The tester's Windows log, verbatim.
-		{"start sing-box service: start inbound/tun[tun-in]: configure tun interface: The system cannot find the file specified.", ReasonAdapter},
-		{"start inbound/mixed[mixed-in]: listen tcp 127.0.0.1:7890: bind: address already in use", ReasonLocal},
-		{"start service: Access is denied.", ReasonLocal},
+		{errors.New("start sing-box service: start inbound/tun[tun-in]: configure tun interface: The system cannot find the file specified."), ReasonAdapter},
+		{errors.New("start inbound/mixed[mixed-in]: listen tcp 127.0.0.1:7890: bind: address already in use"), ReasonLocal},
+		{errors.New("start service: Access is denied."), ReasonLocal},
+		// Config, routing, geo, and Lua script errors fail identically on every server.
+		{errors.New("rule r1: geoip:ru requires an imported geoip.dat database"), ReasonLocal},
+		{errors.New("create Xray: failed to prepare routing script: compile error: register overflow(too many local variables)"), ReasonLocal},
+		{errors.New("create Xray: illegal ip rule: ext:geoip.dat:xx > failed to check code XX from geoip.dat"), ReasonLocal},
+		{xrayconfig.ErrLocalConfig, ReasonLocal},
 		// A server's own problem: the next server may well work.
-		{"vless: parse outbound: missing uuid", ""},
-		{"initialize outbound[proxy]: unknown transport", ""},
+		{errors.New("vless: parse outbound: missing uuid"), ""},
+		{errors.New("initialize outbound[proxy]: unknown transport"), ""},
 	}
 	for _, c := range cases {
-		reason, local := localFailure(errors.New(c.err))
+		reason, local := localFailure(c.err)
 		if reason != c.reason || local != (c.reason != "") {
 			t.Errorf("%q: got (%q, %v), want %q", c.err, reason, local, c.reason)
 		}
 	}
 }
 
-func TestServerFallbackOff(t *testing.T) {
-	off := false
-	settings := models.AppSettings{ServerFallback: &off}
+func TestServerFallbackDefaultAndManualMode(t *testing.T) {
 	profiles := []models.Profile{
 		{ID: "a", Name: "A", SourceDomain: "sub.example", ConfigLink: "vless://00000000-0000-0000-0000-000000000000@a.example:443"},
 		{ID: "b", Name: "B", SourceDomain: "sub.example", ConfigLink: "vless://00000000-0000-0000-0000-000000000000@b.example:443"},
 	}
 	app := &App{}
-	plan, err := app.planConnection(profiles, settings, "sub.example", ModeManual, "b")
+
+	// Default settings have server fallback off in both manual and auto modes.
+	defaults := models.DefaultSettings()
+	defaults.Normalize()
+	if defaults.ServerFallbackOn() {
+		t.Fatal("ServerFallback should default to off")
+	}
+
+	plan, err := app.planConnection(profiles, defaults, "sub.example", ModeManual, "b")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(plan.order) != 1 || plan.order[0] != "b" || plan.resilient {
-		t.Fatalf("manual with fallback off: got %+v, want only b", plan)
+		t.Fatalf("manual default: got %+v, want only b", plan)
 	}
 
+	// Even with server fallback explicitly enabled, a manually selected server
+	// must not silently switch to another server.
 	on := true
-	settings.ServerFallback = &on
+	settings := models.AppSettings{ServerFallback: &on}
 	plan, err = app.planConnection(profiles, settings, "sub.example", ModeManual, "b")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan.order) != 2 || plan.order[0] != "b" || !plan.resilient {
-		t.Fatalf("manual with fallback on: got %+v, want b then a", plan)
+	if len(plan.order) != 1 || plan.order[0] != "b" || plan.resilient {
+		t.Fatalf("manual with fallback on: got %+v, want only b", plan)
+	}
+
+	// Auto mode only falls back when ServerFallback is explicitly enabled.
+	plan, err = app.planConnection(profiles, defaults, "sub.example", ModeAuto, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.order) != 1 || plan.resilient {
+		t.Fatalf("auto default: got %+v, want 1 non-resilient candidate", plan)
+	}
+
+	plan, err = app.planConnection(profiles, settings, "sub.example", ModeAuto, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.order) != 2 || !plan.resilient {
+		t.Fatalf("auto with fallback on: got %+v, want 2 resilient candidates", plan)
 	}
 }
 

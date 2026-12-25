@@ -276,7 +276,6 @@ export default function SettingsPage() {
               "server_fallback",
               t("behaviour.fallback"),
               t("behaviour.fallback.description"),
-              true,
             )}
             {toggle(
               "fastest_server",

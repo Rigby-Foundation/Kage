@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -450,6 +451,9 @@ const (
 // it is reported at once instead of being tried on the whole subscription:
 // nineteen fifteen-second attempts at an adapter that will not come up.
 func localFailure(err error) (reason string, local bool) {
+	if errors.Is(err, xrayconfig.ErrLocalConfig) {
+		return ReasonLocal, true
+	}
 	text := strings.ToLower(err.Error())
 	for _, marker := range []string{"inbound/tun", "configure tun", "open interface", "wintun", "create adapter", "tun device", "utun"} {
 		if strings.Contains(text, marker) {
@@ -459,6 +463,11 @@ func localFailure(err error) (reason string, local bool) {
 	for _, marker := range []string{
 		"start inbound/", "address already in use", "only one usage of each socket address",
 		"access is denied", "permission denied", "operation not permitted", "requires elevation",
+		"invalid xray config", "routing script", "register overflow",
+		"illegal ip rule", "illegal domain rule", "failed to open ",
+		"failed to load code", "failed to check code", "requires an imported",
+		"absent from the imported database", "rule list ", "invalid dns resolver",
+		"native xray dns does not support",
 	} {
 		if strings.Contains(text, marker) {
 			return ReasonLocal, true
@@ -554,18 +563,8 @@ func (a *App) planConnection(
 		selected = candidates[0].ID
 	}
 
-	// Manual selection inside a subscription still falls back to its siblings:
-	// subscription servers come and go, and a dead one should not strand the
-	// user. A single hand-added profile has no siblings to fall back to.
-	if mode == ModeManual && domain != "local" && !forcedExit && settings.ServerFallbackOn() {
-		order := []string{selected}
-		for _, profile := range candidates {
-			if profile.ID != selected {
-				order = append(order, profile.ID)
-			}
-		}
-		return connectionPlan{order: order, resilient: true}, nil
-	}
+	// Manual selection pins the chosen server: if it cannot start, report the
+	// error directly instead of silently switching to another server.
 	return connectionPlan{order: []string{selected}}, nil
 }
 
