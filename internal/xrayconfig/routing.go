@@ -11,12 +11,19 @@ import (
 	"github.com/Rigby-Foundation/Kage/internal/models"
 )
 
+// maxLuaMatcherArgs stays well under gopher-lua's 250-register function call
+// limit so large CIDR, domain, or rule-list matchers never fail compilation
+// with "register overflow(too many local variables)".
+const maxLuaMatcherArgs = 128
+
 // Xray's native Lua router preserves ordered, inverted and logical graph
 // rules without approximating them as a different engine's configuration.
 type routeCompiler struct {
-	request      Request
-	declarations strings.Builder
-	count        int
+	request        Request
+	declarations   strings.Builder
+	count          int
+	needDomainLoop bool
+	needIPLoop     bool
 }
 
 // Check raw values before UsableRules cleans them. A legacy unsupported
@@ -66,14 +73,34 @@ func (c *routeCompiler) matcher(domains, ips []string) string {
 	if len(domains) > 0 {
 		c.count++
 		name := fmt.Sprintf("m%d", c.count)
-		fmt.Fprintf(&c.declarations, "local %s = geo.BuildDomainMatcher(%s)\n", name, luaValues(domains))
-		expressions = append(expressions, name+":MatchAny(domain)")
+		if len(domains) <= maxLuaMatcherArgs {
+			fmt.Fprintf(&c.declarations, "local %s = geo.BuildDomainMatcher(%s)\n", name, luaValues(domains))
+			expressions = append(expressions, name+":MatchAny(domain)")
+		} else {
+			c.needDomainLoop = true
+			fmt.Fprintf(&c.declarations, "local %s = {}\n", name)
+			for chunk, start := 1, 0; start < len(domains); chunk, start = chunk+1, start+maxLuaMatcherArgs {
+				end := min(start+maxLuaMatcherArgs, len(domains))
+				fmt.Fprintf(&c.declarations, "%s[%d] = geo.BuildDomainMatcher(%s)\n", name, chunk, luaValues(domains[start:end]))
+			}
+			expressions = append(expressions, "matchDomains("+name+", domain)")
+		}
 	}
 	if len(ips) > 0 {
 		c.count++
 		name := fmt.Sprintf("m%d", c.count)
-		fmt.Fprintf(&c.declarations, "local %s = geo.BuildIPMatcher(%s)\n", name, luaValues(ips))
-		expressions = append(expressions, name+":AnyMatch(ctx:GetTargetIPs())")
+		if len(ips) <= maxLuaMatcherArgs {
+			fmt.Fprintf(&c.declarations, "local %s = geo.BuildIPMatcher(%s)\n", name, luaValues(ips))
+			expressions = append(expressions, name+":AnyMatch(ctx:GetTargetIPs())")
+		} else {
+			c.needIPLoop = true
+			fmt.Fprintf(&c.declarations, "local %s = {}\n", name)
+			for chunk, start := 1, 0; start < len(ips); chunk, start = chunk+1, start+maxLuaMatcherArgs {
+				end := min(start+maxLuaMatcherArgs, len(ips))
+				fmt.Fprintf(&c.declarations, "%s[%d] = geo.BuildIPMatcher(%s)\n", name, chunk, luaValues(ips[start:end]))
+			}
+			expressions = append(expressions, "matchIPs("+name+", ctx:GetTargetIPs())")
+		}
 	}
 	if len(expressions) == 0 {
 		return "false"
@@ -158,6 +185,17 @@ func (c *routeCompiler) condition(condition models.RoutingCondition) (string, er
 	case models.SourceGeoIP, models.SourceGeoSite, models.SourceRuleSet:
 		var domains, ips []string
 		for _, value := range values {
+			if condition.Kind == models.SourceGeoIP || condition.Kind == models.SourceGeoSite {
+				if asset := strings.TrimSpace(c.request.GeoAssets[condition.Kind]); asset != "" {
+					entry := "ext:" + asset + ":" + value
+					if condition.Kind == models.SourceGeoIP {
+						ips = append(ips, entry)
+					} else {
+						domains = append(domains, entry)
+					}
+					continue
+				}
+			}
 			file := ""
 			if condition.Kind == models.SourceRuleSet {
 				list, ok := c.request.RuleLists[value]
@@ -179,7 +217,7 @@ func (c *routeCompiler) condition(condition models.RoutingCondition) (string, er
 				if c.request.CustomGeo[condition.Kind] {
 					return "", fmt.Errorf("%s:%s is absent from the imported database", condition.Kind, value)
 				}
-				return "", fmt.Errorf("%s:%s requires an imported %s.dat database", condition.Kind, value, condition.Kind)
+				return "", fmt.Errorf("%s:%s requires a %s.dat database", condition.Kind, value, condition.Kind)
 			}
 		}
 		expression = c.matcher(domains, ips)
@@ -278,5 +316,12 @@ func buildRouting(request Request, servers map[string]string, lockdown bool) (st
 	}
 	fmt.Fprintf(&body, "return %s, %s\nend\n", routeExpression(defaultTag), luaString(strconv.Itoa(len(owners))))
 	owners = append(owners, DefaultOwner)
-	return c.declarations.String() + body.String(), owners, nil
+	var helpers strings.Builder
+	if c.needDomainLoop {
+		helpers.WriteString("local function matchDomains(list, domain)\nfor i = 1, #list do if list[i]:MatchAny(domain) then return true end end\nreturn false\nend\n")
+	}
+	if c.needIPLoop {
+		helpers.WriteString("local function matchIPs(list, ips)\nfor i = 1, #list do if list[i]:AnyMatch(ips) then return true end end\nreturn false\nend\n")
+	}
+	return c.declarations.String() + helpers.String() + body.String(), owners, nil
 }

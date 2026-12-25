@@ -3,6 +3,8 @@ package xrayconfig
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/proxy/tun"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func testRequest() Request {
@@ -226,5 +229,159 @@ func TestNativeKillSwitchStartsWithoutAnyProxyEngine(t *testing.T) {
 	}
 	if route.GetOutboundTag() != "drop" {
 		t.Fatal("kill switch allowed internet traffic")
+	}
+}
+
+func appendProtoBytes(b []byte, num protowire.Number, value []byte) []byte {
+	b = protowire.AppendTag(b, num, protowire.BytesType)
+	return protowire.AppendBytes(b, value)
+}
+
+func appendProtoVarint(b []byte, num protowire.Number, value uint64) []byte {
+	b = protowire.AppendTag(b, num, protowire.VarintType)
+	return protowire.AppendVarint(b, value)
+}
+
+func buildTestGeoIPDat(entries map[string][]string) []byte {
+	var list []byte
+	for code, cidrs := range entries {
+		entry := appendProtoBytes(nil, 1, []byte(code))
+		for _, raw := range cidrs {
+			prefix := netip.MustParsePrefix(raw)
+			cidr := appendProtoBytes(nil, 1, prefix.Addr().AsSlice())
+			cidr = appendProtoVarint(cidr, 2, uint64(prefix.Bits()))
+			entry = appendProtoBytes(entry, 2, cidr)
+		}
+		list = appendProtoBytes(list, 1, entry)
+	}
+	return list
+}
+
+func buildTestGeoSiteDat(entries map[string][]struct {
+	kind  uint64
+	value string
+	attr  string
+}) []byte {
+	var list []byte
+	for code, domains := range entries {
+		entry := appendProtoBytes(nil, 1, []byte(code))
+		for _, item := range domains {
+			dom := appendProtoVarint(nil, 1, item.kind)
+			dom = appendProtoBytes(dom, 2, []byte(item.value))
+			if item.attr != "" {
+				dom = appendProtoBytes(dom, 3, appendProtoBytes(nil, 1, []byte(item.attr)))
+			}
+			entry = appendProtoBytes(entry, 2, dom)
+		}
+		list = appendProtoBytes(list, 1, entry)
+	}
+	return list
+}
+
+func TestNativeGeoIPAndGeoSiteLoadDirectlyFromAssetDir(t *testing.T) {
+	assetDir := t.TempDir()
+	// Give RU 500 CIDRs (well above gopher-lua's 250-register limit if expanded).
+	ruCIDRs := make([]string, 500)
+	for i := range ruCIDRs {
+		ruCIDRs[i] = fmt.Sprintf("198.%d.%d.0/24", 18+(i/250), i%250)
+	}
+	if err := os.WriteFile(filepath.Join(assetDir, "builtin-geoip.dat"), buildTestGeoIPDat(map[string][]string{
+		"RU": ruCIDRs,
+		"US": {"203.0.113.0/24"},
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetDir, "geosite.dat"), buildTestGeoSiteDat(map[string][]struct {
+		kind  uint64
+		value string
+		attr  string
+	}{
+		"GOOGLE": {
+			{kind: 2, value: "google.com"},
+			{kind: 3, value: "www.google.cn", attr: "cn"},
+		},
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XRAY_LOCATION_ASSET", assetDir)
+
+	request := testRequest()
+	request.GeoAssets = map[string]string{
+		models.SourceGeoIP:   "builtin-geoip.dat",
+		models.SourceGeoSite: "geosite.dat",
+	}
+	request.Settings.RoutingRules = []models.RoutingRule{
+		{ID: "ru", Kind: models.SourceGeoIP, Values: []string{"ru"}, Action: models.ActionDirect},
+		{ID: "gcn", Kind: models.SourceGeoSite, Values: []string{"google@cn"}, Action: models.ActionBlock},
+	}
+	result, err := Build(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(result.Script, "ext:builtin-geoip.dat:ru") || !strings.Contains(result.Script, "ext:geosite.dat:google@cn") {
+		t.Fatalf("expected native ext: references in Lua script:\n%s", result.Script)
+	}
+	router := startRouter(t, result)
+
+	ruCtx := &rsession.Context{Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.IPAddress([]byte{198, 19, 249, 42}), 443)}}
+	if route, err := router.PickRoute(ruCtx); err != nil || route.GetOutboundTag() != DirectTag {
+		t.Fatalf("RU IP => %v (%v), want %s", route, err, DirectTag)
+	}
+	usCtx := &rsession.Context{Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.IPAddress([]byte{203, 0, 113, 5}), 443)}}
+	if route, err := router.PickRoute(usCtx); err != nil || route.GetOutboundTag() != ExitTag {
+		t.Fatalf("US IP => %v (%v), want %s", route, err, ExitTag)
+	}
+	gcnCtx := &rsession.Context{Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.DomainAddress("www.google.cn"), 443)}}
+	if route, err := router.PickRoute(gcnCtx); err != nil || route.GetOutboundTag() != "block" {
+		t.Fatalf("google@cn => %v (%v), want block", route, err)
+	}
+	gcomCtx := &rsession.Context{Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.DomainAddress("www.google.com"), 443)}}
+	if route, err := router.PickRoute(gcomCtx); err != nil || route.GetOutboundTag() != ExitTag {
+		t.Fatalf("google.com (not @cn) => %v (%v), want %s", route, err, ExitTag)
+	}
+}
+
+func TestLargeRuleListsDoNotHitLuaRegisterLimit(t *testing.T) {
+	cidrs := make([]string, 600)
+	domains := make([]string, 600)
+	for i := range cidrs {
+		cidrs[i] = fmt.Sprintf("198.%d.%d.0/24", 18+(i/250), i%250)
+		domains[i] = fmt.Sprintf("site-%d.example.test", i)
+	}
+	listPath := filepath.Join(t.TempDir(), "large.json")
+	payload, _ := json.Marshal(map[string]any{
+		"version": 3,
+		"rules":   []any{map[string]any{"ip_cidr": cidrs, "domain_suffix": domains}},
+	})
+	if err := os.WriteFile(listPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const listURL = "https://example.test/large.txt"
+	request := testRequest()
+	request.RuleLists = map[string]RuleList{listURL: {Path: listPath}}
+	request.Settings.RoutingRules = []models.RoutingRule{
+		{ID: "large", Kind: models.SourceRuleSet, Values: []string{listURL}, Action: models.ActionDirect},
+	}
+	result, err := Build(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := startRouter(t, result)
+
+	for _, ctx := range []*rsession.Context{
+		{Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.IPAddress([]byte{198, 18, 0, 1}), 443)}},
+		{Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.IPAddress([]byte{198, 20, 99, 1}), 443)}},
+		{Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.DomainAddress("sub.site-0.example.test"), 443)}},
+		{Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.DomainAddress("sub.site-599.example.test"), 443)}},
+	} {
+		route, err := router.PickRoute(ctx)
+		if err != nil || route.GetOutboundTag() != DirectTag {
+			t.Fatalf("large rule match %v => %v (%v), want %s", ctx.Outbound.Target, route, err, DirectTag)
+		}
+	}
+	miss := &rsession.Context{Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.DomainAddress("other.example.net"), 443)}}
+	if route, err := router.PickRoute(miss); err != nil || route.GetOutboundTag() != ExitTag {
+		t.Fatalf("non-matching host => %v (%v), want %s", route, err, ExitTag)
 	}
 }

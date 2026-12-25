@@ -35,7 +35,7 @@ func TestNativeXrayCarriesTrafficAndTracksConnections(t *testing.T) {
 		"routing":   map[string]any{"rules": []any{map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "direct", "ruleTag": "0"}}},
 	})
 	client := startTestService(t)
-	if err := client.StartConfigured(config, "", 1); err != nil {
+	if err := client.StartConfigured(config, "", 1, ""); err != nil {
 		t.Fatal(err)
 	}
 	proxy, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
@@ -100,7 +100,7 @@ func TestNativeXrayCarriesTrafficAndTracksConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The native listener must have been released, ready for the next start.
-	if err := client.StartConfigured(config, "", 1); err != nil {
+	if err := client.StartConfigured(config, "", 1, ""); err != nil {
 		t.Fatal(err)
 	}
 	next, ok := client.TrafficReport()

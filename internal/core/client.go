@@ -447,11 +447,11 @@ func (c *Client) requestWithin(request Request, timeout time.Duration) (Response
 }
 
 // Start runs a native Xray config without generated routing (e.g. integration tests).
-func (c *Client) Start(configJSON []byte) error { return c.StartConfigured(configJSON, "", 0) }
+func (c *Client) Start(configJSON []byte) error { return c.StartConfigured(configJSON, "", 0, "") }
 
 // StartConfigured starts Xray and the app's generated routing graph.
-func (c *Client) StartConfigured(configJSON []byte, script string, ruleCount int) error {
-	message := Request{Cmd: CmdStart, Config: json.RawMessage(configJSON), Script: script, RuleCount: ruleCount}
+func (c *Client) StartConfigured(configJSON []byte, script string, ruleCount int, assetDir string) error {
+	message := Request{Cmd: CmdStart, Config: json.RawMessage(configJSON), Script: script, RuleCount: ruleCount, AssetDir: assetDir}
 	if runtime.GOOS == "ios" {
 		data, err := json.Marshal(message)
 		if err != nil {

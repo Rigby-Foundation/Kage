@@ -28,7 +28,9 @@ func (e localConfigError) Error() string        { return e.err.Error() }
 func (e localConfigError) Unwrap() error        { return e.err }
 func (e localConfigError) Is(target error) bool { return target == ErrLocalConfig }
 
-func wrapLocalConfig(err error) error {
+// WrapLocalConfig marks an error as local/configuration-related so connection
+// failover stops immediately instead of retrying other servers.
+func WrapLocalConfig(err error) error {
 	if err == nil || errors.Is(err, ErrLocalConfig) {
 		return err
 	}
@@ -48,6 +50,7 @@ type Request struct {
 	Profiles      []models.Profile
 	Settings      models.AppSettings
 	MixedPort     int
+	GeoAssets     map[string]string
 	LocalRuleSets map[string]string
 	CustomGeo     map[string]bool
 	RuleLists     map[string]RuleList
@@ -78,7 +81,7 @@ func Build(request Request) (Result, error) {
 	settings := request.Settings
 	settings.Normalize()
 	if err := validateRoutingCapabilities(settings.RoutingRules); err != nil {
-		return Result{}, wrapLocalConfig(err)
+		return Result{}, WrapLocalConfig(err)
 	}
 	request.Settings = settings
 	result := Result{ServerFor: map[string]string{}}
@@ -215,12 +218,12 @@ func Build(request Request) (Result, error) {
 	)
 	script, owners, err := buildRouting(request, servers, false)
 	if err != nil {
-		return result, wrapLocalConfig(err)
+		return result, WrapLocalConfig(err)
 	}
 	result.Script, result.RuleOwners = script, owners
 	dns, err := buildDNS(request, domains)
 	if err != nil {
-		return result, wrapLocalConfig(err)
+		return result, WrapLocalConfig(err)
 	}
 	config := map[string]any{"log": buildLog(settings), "inbounds": buildInbounds(settings, request.MixedPort, !request.DisableTUN, runtime.GOOS), "outbounds": outbounds, "dns": dns}
 	if len(selectors) > 1 {

@@ -228,7 +228,7 @@ func (a *App) engageLockdown() {
 		return
 	}
 	a.lockedDown.Store(true)
-	if err := a.core.StartConfigured(config.JSON, config.Script, len(config.RuleOwners)); err != nil {
+	if err := a.core.StartConfigured(config.JSON, config.Script, len(config.RuleOwners), storage.GeoDir()); err != nil {
 		a.lockedDown.Store(false)
 		a.appendLog("WARN kill switch could not block traffic: " + err.Error())
 		return
@@ -675,11 +675,14 @@ func (a *App) startProfile(
 	// footprint for minutes after every connect.
 	defer releaseMemory()
 
-	// Rule-sets from the user's own geoip.dat / geosite.dat, if any. What
-	// they lack is reported, not fatal: the rest of the routing still works.
-	localSets, customGeo, geoWarnings := geoRuleSets(settings)
+	// Resolve custom or built-in geoip.dat / geosite.dat so Xray loads codes
+	// natively via ext:<file>:<code> instead of expanding CIDRs into Lua.
+	geoAssets, customGeo, geoWarnings, err := a.prepareGeoAssets(settings)
 	for _, warning := range geoWarnings {
 		a.appendLog("WARN " + warning)
+	}
+	if err != nil {
+		return xrayconfig.WrapLocalConfig(err)
 	}
 
 	// Rule lists the core cannot read itself, converted; refreshed when
@@ -691,7 +694,7 @@ func (a *App) startProfile(
 
 	result, err := xrayconfig.Build(xrayconfig.Request{
 		Profile: profile, Profiles: profiles, Settings: settings, MixedPort: MixedPort,
-		LocalRuleSets: localSets, CustomGeo: customGeo, RuleLists: lists,
+		GeoAssets: geoAssets, CustomGeo: customGeo, RuleLists: lists,
 		Alternatives: alternatives, Resolve: a.resolveServers,
 	})
 	if err != nil {
@@ -707,7 +710,7 @@ func (a *App) startProfile(
 	}
 	a.mu.Unlock()
 	a.appendLog(fmt.Sprintf("Starting %s with Xray", profile.Name))
-	return a.core.StartConfigured(result.JSON, result.Script, len(result.RuleOwners))
+	return a.core.StartConfigured(result.JSON, result.Script, len(result.RuleOwners), storage.GeoDir())
 }
 
 // fastestCandidates bounds the servers the core keeps measuring. Each is

@@ -27,6 +27,7 @@ func StartTunnel(data []byte, fd int) error {
 		Config    json.RawMessage `json:"config"`
 		Script    string          `json:"script"`
 		RuleCount int             `json:"rule_count"`
+		AssetDir  string          `json:"asset_dir"`
 	}
 	if err := json.Unmarshal(data, &request); err != nil {
 		return err
@@ -34,7 +35,7 @@ func StartTunnel(data []byte, fd int) error {
 	if err := os.Setenv("XRAY_TUN_FD", strconv.Itoa(fd)); err != nil {
 		return err
 	}
-	if err := instance.StartConfig(request.Config, request.Script, request.RuleCount, nil); err != nil {
+	if err := instance.StartConfig(request.Config, request.Script, request.RuleCount, request.AssetDir, nil); err != nil {
 		_ = os.Unsetenv("XRAY_TUN_FD")
 		return err
 	}

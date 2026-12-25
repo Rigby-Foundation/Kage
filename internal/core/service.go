@@ -313,11 +313,11 @@ func (s *Service) handle(request Request) Response {
 		if !s.instance.Running() {
 			removeStaleAdapter(logf)
 		}
-		err := s.instance.StartConfigured(config, request.Script, request.RuleCount, s.broadcastLog)
+		err := s.instance.StartConfigured(config, request.Script, request.RuleCount, request.AssetDir, s.broadcastLog)
 		// A leftover adapter appeared, or was missed: clear it and try once more.
 		if adapterNameTaken(err) && !s.instance.Running() {
 			removeStaleAdapter(logf)
-			err = s.instance.StartConfigured(config, request.Script, request.RuleCount, s.broadcastLog)
+			err = s.instance.StartConfigured(config, request.Script, request.RuleCount, request.AssetDir, s.broadcastLog)
 		}
 		if err != nil {
 			response.OK, response.Error = false, err.Error()

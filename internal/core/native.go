@@ -21,9 +21,9 @@ func (i *Instance) RuleHits() ([]int, bool)               { return i.runtime.Rul
 func (i *Instance) Connections() ([]ConnectionInfo, bool) { return i.runtime.Connections() }
 func (i *Instance) CloseConnection(id string) error       { return i.runtime.CloseConnection(id) }
 func (i *Instance) Start(config []byte, sink LogSink) error {
-	return i.StartConfigured(config, "", 0, sink)
+	return i.StartConfigured(config, "", 0, "", sink)
 }
-func (i *Instance) StartConfigured(config []byte, script string, rules int, sink LogSink) error {
+func (i *Instance) StartConfigured(config []byte, script string, rules int, assetDir string, sink LogSink) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if err := i.stopLocked(); err != nil {
@@ -37,7 +37,7 @@ func (i *Instance) StartConfigured(config []byte, script string, rules int, sink
 	if err != nil {
 		return err
 	}
-	if err = i.runtime.StartConfig(config, script, rules, sink); err != nil {
+	if err = i.runtime.StartConfig(config, script, rules, assetDir, sink); err != nil {
 		cleanup()
 		return err
 	}

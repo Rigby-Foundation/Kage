@@ -71,11 +71,14 @@ func (i *Instance) Running() bool { i.mu.Lock(); defer i.mu.Unlock(); return i.i
 // StartConfig stops the previous instance and starts Xray from native JSON.
 // Generated routing code is written to a private, short-lived file because
 // Xray's Lua router accepts file paths, not inline programs.
-func (i *Instance) StartConfig(config []byte, script string, ruleCount int, sink LogSink) error {
+func (i *Instance) StartConfig(config []byte, script string, ruleCount int, assetDir string, sink LogSink) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if err := i.stopLocked(); err != nil {
 		return err
+	}
+	if assetDir != "" {
+		_ = os.Setenv("XRAY_LOCATION_ASSET", assetDir)
 	}
 	if script != "" {
 		var root map[string]any

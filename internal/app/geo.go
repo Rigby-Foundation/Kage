@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +16,6 @@ import (
 	"github.com/Rigby-Foundation/Kage/internal/geodat"
 	"github.com/Rigby-Foundation/Kage/internal/models"
 	"github.com/Rigby-Foundation/Kage/internal/storage"
-	"github.com/Rigby-Foundation/Kage/internal/xrayconfig"
 )
 
 // ---------------------------------------------------------------------------
@@ -29,14 +27,26 @@ import (
 // disk.
 const maxGeoFileSize = 256 << 20
 
+// builtInGeoMaxAge is how long an auto-downloaded built-in geo database is
+// reused before checking for a newer copy.
+const builtInGeoMaxAge = 7 * 24 * time.Hour
+
+// builtInGeoURLs points to the standard Xray geoip.dat and geosite.dat
+// releases used when the user has not imported their own file.
+var builtInGeoURLs = map[string]string{
+	models.SourceGeoIP:   "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat",
+	models.SourceGeoSite: "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+}
+
 // geoCodes caches each kind's code list for suggestions, keyed by the file's
-// modification time so a replaced file is read again.
+// path and modification time so switching or replacing a file refreshes it.
 type geoCodes struct {
 	mu      sync.Mutex
 	entries map[string]geoCodeEntry
 }
 
 type geoCodeEntry struct {
+	path     string
 	modified time.Time
 	codes    []string
 }
@@ -81,22 +91,9 @@ func (a *App) DownloadGeoFile(rawURL string) (models.AppSettings, error) {
 		return a.GetSettings(), fmt.Errorf("enter an http or https address")
 	}
 
-	client := &http.Client{Timeout: 3 * time.Minute}
-	request, err := http.NewRequestWithContext(a.context(), http.MethodGet, parsed.String(), nil)
+	data, err := a.downloadGeoBytes(parsed.String())
 	if err != nil {
 		return a.GetSettings(), err
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return a.GetSettings(), fmt.Errorf("download failed: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return a.GetSettings(), fmt.Errorf("download failed: the server answered %d", response.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxGeoFileSize+1))
-	if err != nil {
-		return a.GetSettings(), fmt.Errorf("download failed: %w", err)
 	}
 
 	name := path.Base(parsed.Path)
@@ -104,6 +101,45 @@ func (a *App) DownloadGeoFile(rawURL string) (models.AppSettings, error) {
 		name = parsed.Host
 	}
 	return a.installGeoFile(data, models.GeoFile{Source: "url", Name: name, URL: parsed.String()})
+}
+
+func (a *App) downloadGeoBytes(rawURL string) ([]byte, error) {
+	client := &http.Client{Timeout: 3 * time.Minute}
+	request, err := http.NewRequestWithContext(a.context(), http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("download failed: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, fmt.Errorf("download failed: the server answered %d", response.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxGeoFileSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("download failed: %w", err)
+	}
+	if len(data) > maxGeoFileSize {
+		return nil, fmt.Errorf("the file is larger than %d MB", maxGeoFileSize>>20)
+	}
+	return data, nil
+}
+
+func writeAtomicFile(target string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	temporary := target + ".part"
+	if err := os.WriteFile(temporary, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(temporary, target); err != nil {
+		_ = os.Remove(temporary)
+		return err
+	}
+	return nil
 }
 
 // installGeoFile validates a geo file, stores it as its kind, and records it.
@@ -125,16 +161,7 @@ func (a *App) installGeoFile(data []byte, info models.GeoFile) (models.AppSettin
 
 	// Through a temporary file, so a failed write never leaves half a file
 	// where a working one was.
-	target := storage.GeoFilePath(string(kind))
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return a.GetSettings(), err
-	}
-	temporary := target + ".part"
-	if err := os.WriteFile(temporary, data, 0o644); err != nil {
-		return a.GetSettings(), err
-	}
-	if err := os.Rename(temporary, target); err != nil {
-		_ = os.Remove(temporary)
+	if err := writeAtomicFile(storage.GeoFilePath(string(kind)), data); err != nil {
 		return a.GetSettings(), err
 	}
 
@@ -169,18 +196,22 @@ func (a *App) RemoveGeoFile(kind string) (models.AppSettings, error) {
 	return a.SaveSettings(settings)
 }
 
-// GetGeoCodes lists the codes in the user's file of one kind, for
-// suggestions while typing. Empty when there is no custom file.
+// GetGeoCodes lists the codes in the active geo file of one kind (custom if
+// imported, otherwise the cached built-in copy), for suggestions while typing.
 func (a *App) GetGeoCodes(kind string) []string {
 	filePath := storage.GeoFilePath(kind)
 	stat, err := os.Stat(filePath)
 	if err != nil {
-		return []string{}
+		filePath = storage.BuiltinGeoFilePath(kind)
+		stat, err = os.Stat(filePath)
+		if err != nil {
+			return []string{}
+		}
 	}
 
 	geoCodeCache.mu.Lock()
 	defer geoCodeCache.mu.Unlock()
-	if entry, ok := geoCodeCache.entries[kind]; ok && entry.modified.Equal(stat.ModTime()) {
+	if entry, ok := geoCodeCache.entries[kind]; ok && entry.path == filePath && entry.modified.Equal(stat.ModTime()) {
 		return entry.codes
 	}
 	data, err := os.ReadFile(filePath)
@@ -191,17 +222,17 @@ func (a *App) GetGeoCodes(kind string) []string {
 	if err != nil {
 		return []string{}
 	}
-	geoCodeCache.entries[kind] = geoCodeEntry{modified: stat.ModTime(), codes: codes}
+	geoCodeCache.entries[kind] = geoCodeEntry{path: filePath, modified: stat.ModTime(), codes: codes}
 	return codes
 }
 
-// geoRuleSets writes a source rule-set for every geo value the routing uses
-// that the user's own files cover, and reports what it could not find.
-//
-// It runs at connect time, so the sets always match the files as they are
-// now. The core reloads a local rule-set when its file changes.
-func geoRuleSets(settings models.AppSettings) (local map[string]string, custom map[string]bool, warnings []string) {
-	local = map[string]string{}
+// prepareGeoAssets resolves the native .dat file for every geoip/geosite kind
+// referenced by the routing graph. When the user has not imported their own
+// database, the standard built-in geoip.dat / geosite.dat is downloaded and
+// cached in storage.GeoDir so Xray loads codes directly via ext:<file>:<code>
+// without expanding thousands of entries into Lua.
+func (a *App) prepareGeoAssets(settings models.AppSettings) (assets map[string]string, custom map[string]bool, warnings []string, err error) {
+	assets = map[string]string{}
 	custom = map[string]bool{}
 
 	wanted := map[string][]string{}
@@ -213,89 +244,96 @@ func geoRuleSets(settings models.AppSettings) (local map[string]string, custom m
 		}
 	}
 
-	for kind, values := range wanted {
-		if _, ok := settings.GeoFiles[kind]; !ok || len(values) == 0 {
-			continue
-		}
-		data, err := os.ReadFile(storage.GeoFilePath(kind))
-		if err != nil {
-			// The record is there but the file is gone: back to built-in
-			// sets rather than refusing to connect.
-			warnings = append(warnings, fmt.Sprintf("Custom %s.dat is missing; using the built-in rule-sets.", kind))
-			continue
-		}
-		custom[kind] = true
-
-		write := func(value string, rule map[string]any) {
-			target := filepath.Join(storage.RuleSetDir(), kind+"-"+safeFileName(value)+".json")
-			body, err := json.Marshal(map[string]any{"version": 3, "rules": []any{rule}})
-			if err == nil {
-				err = os.WriteFile(target, body, 0o644)
-			}
-			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("Could not write the rule-set for %s:%s: %v", kind, value, err))
-				return
-			}
-			local[xrayconfig.RuleSetTag(kind, value)] = target
-		}
-		missing := func(value string) {
-			warnings = append(warnings, fmt.Sprintf("%s:%s is not in your %s.dat; that entry is skipped.", kind, value, kind))
-		}
-
-		if kind == models.SourceGeoIP {
-			found, err := geodat.LookupIPs(data, values)
-			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("Could not read your geoip.dat: %v", err))
-				continue
-			}
-			for _, value := range values {
-				prefixes := found[strings.ToLower(value)]
-				if len(prefixes) == 0 {
-					missing(value)
-					continue
-				}
-				cidrs := make([]string, len(prefixes))
-				for i, prefix := range prefixes {
-					cidrs[i] = prefix.String()
-				}
-				write(value, map[string]any{"ip_cidr": cidrs})
-			}
+	for _, kind := range []string{models.SourceGeoIP, models.SourceGeoSite} {
+		values := wanted[kind]
+		if len(values) == 0 {
 			continue
 		}
 
-		queries := make([]geodat.Query, len(values))
-		for i, value := range values {
-			queries[i] = geodat.ParseQuery(value)
-		}
-		found, err := geodat.LookupSites(data, queries)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("Could not read your geosite.dat: %v", err))
-			continue
-		}
-		for i, value := range values {
-			sites := found[queries[i]]
-			if sites.Empty() {
-				missing(value)
-				continue
+		var filePath string
+		var data []byte
+		if _, imported := settings.GeoFiles[kind]; imported {
+			candidate := storage.GeoFilePath(kind)
+			readData, readErr := os.ReadFile(candidate)
+			if readErr == nil {
+				custom[kind] = true
+				filePath, data = candidate, readData
+			} else {
+				warnings = append(warnings, fmt.Sprintf("Custom %s.dat is missing; using the built-in database.", kind))
 			}
-			rule := map[string]any{}
-			for field, list := range map[string][]string{
-				"domain":         sites.Domain,
-				"domain_suffix":  sites.Suffix,
-				"domain_keyword": sites.Keyword,
-				"domain_regex":   sites.Regex,
-			} {
-				if len(list) > 0 {
-					rule[field] = list
+		}
+
+		if filePath == "" {
+			filePath = storage.BuiltinGeoFilePath(kind)
+			stat, statErr := os.Stat(filePath)
+			if statErr != nil || time.Since(stat.ModTime()) > builtInGeoMaxAge {
+				if statErr != nil {
+					a.appendLog(fmt.Sprintf("Downloading built-in %s.dat", kind))
+				}
+				downloaded, dlErr := a.downloadBuiltInGeo(kind)
+				if dlErr != nil {
+					if statErr != nil {
+						return nil, custom, warnings, fmt.Errorf("could not download built-in %s.dat (%v); import %s.dat in Routing → Geo data or check your connection", kind, dlErr, kind)
+					}
+					warnings = append(warnings, fmt.Sprintf("Could not update built-in %s.dat (%v); using the copy from %s.", kind, dlErr, stat.ModTime().Format("2006-01-02")))
+				} else if writeErr := writeAtomicFile(filePath, downloaded); writeErr != nil {
+					if statErr != nil {
+						return nil, custom, warnings, fmt.Errorf("could not save built-in %s.dat: %w", kind, writeErr)
+					}
+					warnings = append(warnings, fmt.Sprintf("Could not update built-in %s.dat: %v", kind, writeErr))
+				} else {
+					data = downloaded
 				}
 			}
-			write(value, rule)
+			if data == nil {
+				readData, readErr := os.ReadFile(filePath)
+				if readErr != nil {
+					return nil, custom, warnings, fmt.Errorf("could not read %s.dat: %w", kind, readErr)
+				}
+				data = readData
+			}
 		}
+
+		available, codeErr := geodat.Codes(data)
+		if codeErr != nil {
+			return nil, custom, warnings, fmt.Errorf("could not read %s.dat: %w", kind, codeErr)
+		}
+		present := make(map[string]bool, len(available))
+		for _, code := range available {
+			present[code] = true
+		}
+		for _, value := range values {
+			code := strings.ToLower(value)
+			if kind == models.SourceGeoSite {
+				code = geodat.ParseQuery(value).Code
+			}
+			if !present[code] {
+				if custom[kind] {
+					return nil, custom, warnings, fmt.Errorf("%s:%s is absent from the imported %s.dat database", kind, value, kind)
+				}
+				return nil, custom, warnings, fmt.Errorf("%s:%s is not in %s.dat", kind, value, kind)
+			}
+		}
+		assets[kind] = filepath.Base(filePath)
 	}
-	return local, custom, warnings
+	return assets, custom, warnings, nil
 }
 
-// safeFileName keeps a geo code usable as part of a file name everywhere.
-func safeFileName(value string) string {
-	return strings.NewReplacer("@", "_at_", "!", "_not_").Replace(value)
+func (a *App) downloadBuiltInGeo(kind string) ([]byte, error) {
+	rawURL := builtInGeoURLs[kind]
+	if rawURL == "" {
+		return nil, fmt.Errorf("no built-in source for %s", kind)
+	}
+	data, err := a.downloadGeoBytes(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	detected, err := geodat.DetectKind(data)
+	if err != nil {
+		return nil, err
+	}
+	if string(detected) != kind {
+		return nil, fmt.Errorf("downloaded %s.dat contains %s data instead", kind, detected)
+	}
+	return data, nil
 }

@@ -104,8 +104,11 @@ func RuntimeDir() string {
 // moving or deleting the original does not break routing.
 func GeoDir() string { return filepath.Join(DataDir(), "geo") }
 
-// GeoFilePath is where the file of one kind lives.
+// GeoFilePath is where the user's custom file of one kind lives.
 func GeoFilePath(kind string) string { return filepath.Join(GeoDir(), kind+".dat") }
+
+// BuiltinGeoFilePath is where the auto-downloaded built-in database of one kind lives.
+func BuiltinGeoFilePath(kind string) string { return filepath.Join(GeoDir(), "builtin-"+kind+".dat") }
 
 // RuleSetDir holds the rule-sets generated from those files at connect time.
 func RuleSetDir() string { return filepath.Join(RuntimeDir(), "rulesets") }

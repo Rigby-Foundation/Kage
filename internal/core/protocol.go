@@ -66,6 +66,8 @@ type Request struct {
 	// Script is generated routing code, stored privately for this run.
 	Script    string `json:"script,omitempty"`
 	RuleCount int    `json:"rule_count,omitempty"`
+	// AssetDir is where Xray loads geoip.dat / geosite.dat files from.
+	AssetDir string `json:"asset_dir,omitempty"`
 }
 
 // Response answers exactly one Request.
