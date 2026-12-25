@@ -2,6 +2,7 @@ package xrayconfig
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"regexp"
 	"runtime"
@@ -236,7 +237,7 @@ func (c *routeCompiler) condition(condition models.RoutingCondition) (string, er
 func buildRouting(request Request, servers map[string]string, lockdown bool) (string, []string, error) {
 	c := routeCompiler{request: request}
 	c.declarations.WriteString("local geo = require('xray.geodata')\nlocal router = require('xray.router')\n")
-	private := c.matcher(nil, []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "fc00::/7", "fe80::/10", "::1/128", "ff00::/8"})
+	private := c.matcher(nil, []string{"10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "fc00::/7", "fe80::/10", "::1/128", "ff00::/8"})
 	localNames := c.matcher([]string{"domain:local", "domain:lan", "domain:home.arpa"}, nil)
 	var body strings.Builder
 	body.WriteString("function HandleRoute(ctx, inbound, sourcePort, port, localPort, domain, network, protocol)\n")
@@ -262,10 +263,15 @@ func buildRouting(request Request, servers map[string]string, lockdown bool) (st
 		}
 		return luaString(tag)
 	}
+	dnsTag := ExitTag
+	if isPrivateDNSServer(request.Settings.DNS) {
+		dnsTag = DirectTag
+	}
 	if lockdown {
 		defaultTag = "drop"
+		dnsTag = "drop"
 	}
-	fmt.Fprintf(&body, "if inbound == 'dns-query' then return %s end\n", routeExpression(defaultTag))
+	fmt.Fprintf(&body, "if inbound == 'dns-query' then return %s end\n", routeExpression(dnsTag))
 	body.WriteString("if port == 53 then return 'dns-out' end\n")
 	fmt.Fprintf(&body, "if %s or %s then return 'direct' end\n", private, localNames)
 	// Resolve the owner once per connection, only when a graph or lockdown
@@ -324,4 +330,21 @@ func buildRouting(request Request, servers map[string]string, lockdown bool) (st
 		helpers.WriteString("local function matchIPs(list, ips)\nfor i = 1, #list do if list[i]:AnyMatch(ips) then return true end end\nreturn false\nend\n")
 	}
 	return c.declarations.String() + helpers.String() + body.String(), owners, nil
+}
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// isPrivateDNSServer reports whether the configured DNS resolver lives on a
+// local, loopback, or CGNAT address that is unreachable through a remote proxy.
+func isPrivateDNSServer(raw string) bool {
+	dns, ok := models.ParseDNSServer(raw)
+	if !ok {
+		return false
+	}
+	addr, err := netip.ParseAddr(strings.Trim(dns.Server, "[]"))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || cgnatPrefix.Contains(addr)
 }

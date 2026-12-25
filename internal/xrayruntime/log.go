@@ -28,6 +28,7 @@ func (xrayLogHandler) Handle(message commonlog.Message) {
 		return
 	}
 	level := "info"
+	text := strings.TrimSpace(message.String())
 	if general, ok := message.(*commonlog.GeneralMessage); ok {
 		switch general.Severity {
 		case commonlog.Severity_Error:
@@ -36,9 +37,35 @@ func (xrayLogHandler) Handle(message commonlog.Message) {
 			level = "warn"
 		case commonlog.Severity_Debug:
 			level = "debug"
+		case commonlog.Severity_Info:
+			if !shouldLogInfo(text) {
+				return
+			}
 		}
 	}
-	(*sink)(level, strings.TrimSpace(message.String()))
+	(*sink)(level, text)
+}
+
+// shouldLogInfo keeps actionable Xray info diagnostics (such as outbound dial
+// errors and TUN interface updates, which Xray logs at INFO) while dropping
+// high-volume per-connection chatter.
+func shouldLogInfo(message string) bool {
+	lower := strings.ToLower(message)
+	for _, needle := range []string{
+		"failed",
+		"falied", // Xray's proxy/tun/handler.go spells this "falied to set interface".
+		"unable",
+		"error",
+		"update interface",
+		"weak host send",
+		"blocked outside",
+		"bind",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // startXray runs Xray from its JSON config.

@@ -211,7 +211,7 @@ func Build(request Request) (Result, error) {
 		}
 	}
 	outbounds = append(outbounds,
-		map[string]any{"tag": DirectTag, "protocol": "freedom", "settings": map[string]any{"domainStrategy": "UseIP"}},
+		map[string]any{"tag": DirectTag, "protocol": "freedom", "streamSettings": map[string]any{"sockopt": map[string]any{"domainStrategy": "UseIP"}}},
 		map[string]any{"tag": "block", "protocol": "blackhole", "settings": map[string]any{"response": map[string]any{"type": "http"}}},
 		map[string]any{"tag": "drop", "protocol": "blackhole"},
 		map[string]any{"tag": "dns-out", "protocol": "dns"},
@@ -235,7 +235,7 @@ func Build(request Request) (Result, error) {
 }
 
 func buildLog(settings models.AppSettings) map[string]any {
-	level := "warning"
+	level := "info"
 	if !settings.LoggingOn() {
 		level = "none"
 	}
@@ -255,8 +255,9 @@ func buildInbounds(settings models.AppSettings, port int, tun bool, platform str
 			options["autoSystemRoutingTable"] = []string{"0.0.0.0/0", "::/0"}
 			options["autoOutboundsInterface"] = "auto"
 			if platform == "windows" {
+				// Leave autoSystemWfpBlockLeak unset: Xray's "dns" WFP filter blocks
+				// other VPNs' DNS (such as Tailscale MagicDNS) and local resolvers.
 				options["name"] = "NuggetVPN"
-				options["autoSystemWfpBlockLeak"] = []string{"dns", "misconfigtun"}
 			}
 			if platform == "linux" {
 				options["autoSystemDnsToGateway"] = true

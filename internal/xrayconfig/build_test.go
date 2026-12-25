@@ -385,3 +385,59 @@ func TestLargeRuleListsDoNotHitLuaRegisterLimit(t *testing.T) {
 		t.Fatalf("non-matching host => %v (%v), want %s", route, err, ExitTag)
 	}
 }
+
+func TestWindowsTUNOmitsWFPBlockLeak(t *testing.T) {
+	inbounds := buildInbounds(models.DefaultSettings(), 10808, true, "windows")
+	options := inbounds[0]["settings"].(map[string]any)
+	if options["name"] != "NuggetVPN" {
+		t.Fatalf("unexpected Windows TUN name: %v", options["name"])
+	}
+	if _, exists := options["autoSystemWfpBlockLeak"]; exists {
+		t.Fatalf("Windows TUN must not enable autoSystemWfpBlockLeak by default: %v", options["autoSystemWfpBlockLeak"])
+	}
+}
+
+func TestDNSQueryAndCGNATRouting(t *testing.T) {
+	// With Default=Direct or Default=Block, public DNS queries still travel via
+	// the VPN tunnel (avoiding ISP UDP-53 drops/poisoning and block blackholing),
+	// while Tailscale/CGNAT peers (100.64.0.0/10) stay direct.
+	for _, defaultAction := range []string{models.ActionDirect, models.ActionBlock} {
+		request := testRequest()
+		request.Settings.DefaultAction = defaultAction
+		result, err := Build(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		router := startRouter(t, result)
+		dnsCtx := &rsession.Context{
+			Inbound:  &session.Inbound{Tag: "dns-query"},
+			Outbound: &session.Outbound{Target: xnet.UDPDestination(xnet.IPAddress([]byte{1, 1, 1, 1}), 53)},
+		}
+		if route, err := router.PickRoute(dnsCtx); err != nil || route.GetOutboundTag() != ExitTag {
+			t.Fatalf("default=%s: dns-query => %v (%v), want %s", defaultAction, route, err, ExitTag)
+		}
+		tsCtx := &rsession.Context{
+			Inbound:  &session.Inbound{Tag: TunTag},
+			Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.IPAddress([]byte{100, 100, 10, 5}), 443)},
+		}
+		if route, err := router.PickRoute(tsCtx); err != nil || route.GetOutboundTag() != DirectTag {
+			t.Fatalf("default=%s: CGNAT/Tailscale peer => %v (%v), want %s", defaultAction, route, err, DirectTag)
+		}
+	}
+
+	// A private/LAN DNS server goes direct because the remote proxy cannot reach it.
+	request := testRequest()
+	request.Settings.DNS = "192.168.1.1"
+	result, err := Build(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := startRouter(t, result)
+	dnsCtx := &rsession.Context{
+		Inbound:  &session.Inbound{Tag: "dns-query"},
+		Outbound: &session.Outbound{Target: xnet.UDPDestination(xnet.IPAddress([]byte{192, 168, 1, 1}), 53)},
+	}
+	if route, err := router.PickRoute(dnsCtx); err != nil || route.GetOutboundTag() != DirectTag {
+		t.Fatalf("private DNS => %v (%v), want %s", route, err, DirectTag)
+	}
+}
