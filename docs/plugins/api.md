@@ -143,3 +143,4 @@ own SDK:
 - **App to page:**
   - `{ nugget: 1, id, result }` or `{ nugget: 1, id, error }`: an answer;
   - `{ nugget: 1, event, data }`: an event.
+  
