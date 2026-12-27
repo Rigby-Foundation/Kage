@@ -93,7 +93,7 @@ const NAMES: Record<string, string[]> = {
     pt: ["Portugal", "Португалия", "Португалія", "Lisbon", "Лиссабон"],
     qa: ["Qatar", "Катар", "Doha"],
     ro: ["Romania", "Румыния", "Румунія", "Bucharest", "Бухарест"],
-    rs: ["Serbia", "Сербия", "Сербія", "Belgrade", "Белград"],
+    rs: ["Serbia", "Србија", "Srbija", "Сербия", "Сербія", "Belgrade", "Београд", "Beograd", "Белград"],
     ru: ["Russia", "Россия", "Росія", "Moscow", "Москва", "Saint Petersburg", "St. Petersburg", "Санкт-Петербург", "Петербург"],
     sa: ["Saudi Arabia", "Саудовская Аравия", "Riyadh"],
     se: ["Sweden", "Швеция", "Швеція", "Stockholm", "Стокгольм"],

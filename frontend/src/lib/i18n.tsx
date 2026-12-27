@@ -22,6 +22,7 @@ import en from "@/locales/en";
 import fa from "@/locales/fa";
 import ja from "@/locales/ja";
 import ru from "@/locales/ru";
+import sr from "@/locales/sr";
 import uk from "@/locales/uk";
 import zh from "@/locales/zh";
 
@@ -47,6 +48,7 @@ export type Script = "latin" | "cyrillic" | "hans" | "jpan" | "arab";
  * script is new — fonts that cover it in lib/appearance.ts.
  */
 export const LANGUAGES = [
+    { id: "sr", label: "Српски", tag: "sr-Cyrl", script: "cyrillic", dir: "ltr" },
     { id: "en", label: "English", tag: "en", script: "latin", dir: "ltr" },
     { id: "ru", label: "Русский", tag: "ru", script: "cyrillic", dir: "ltr" },
     { id: "uk", label: "Українська", tag: "uk", script: "cyrillic", dir: "ltr" },
@@ -64,7 +66,7 @@ export function scriptOf(language: Language): Script {
 /** What the user picked: a language, or whatever the system uses. */
 export type LanguageChoice = Language | "system";
 
-const CATALOG: Record<Language, Messages> = { en, ru, uk, zh, ja, fa };
+const CATALOG: Record<Language, Messages> = { en, sr, ru, uk, zh, ja, fa };
 const STORAGE_KEY = "nugget.language";
 
 /** The first of the system's preferred languages this app has. */
@@ -99,9 +101,9 @@ function loadChoice(): LanguageChoice {
             return stored as LanguageChoice;
         }
     } catch {
-        // Storage unavailable: follow the system.
+        // Use the same default as on first launch.
     }
-    return "system";
+    return "sr";
 }
 
 export type Params = Record<string, string | number>;
