@@ -39,7 +39,7 @@ func (a *App) buildTray() {
 		tray.OnClick(a.ShowWindow)
 	}
 	a.tray = tray
-	a.trayLanguage = "sr"
+	a.trayLanguage = "en"
 	a.refreshTrayMenu()
 }
 
@@ -49,10 +49,10 @@ type trayText struct{ open, disconnect, quit, routing, mainSetup string }
 // built here, not in the webview, so it cannot use the UI's translations;
 // five strings are not worth sharing a catalogue over.
 var trayLabels = map[string]trayText{
-	"sr": {"Отвори Какицу", "Прекини везу", "Изађи из Какице", "Усмеравање", "Главна"},
 	"en": {"Open Kage", "Disconnect", "Quit Kage", "Routing", "Main"},
 	"ru": {"Открыть Kage", "Отключиться", "Выйти из Kage", "Маршрутизация", "Основная"},
 	"uk": {"Відкрити Kage", "Відключитися", "Вийти з Kage", "Маршрутизація", "Основна"},
+	"sr": {"Отвори Kage", "Прекини везу", "Изађи из Kage", "Усмеравање", "Главна"},
 	"zh": {"打开 Kage", "断开连接", "退出 Kage", "路由", "主要"},
 	"ja": {"Kage を開く", "切断", "Kage を終了", "ルーティング", "メイン"},
 	"fa": {"باز کردن Kage", "قطع اتصال", "خروج از Kage", "مسیریابی", "اصلی"},

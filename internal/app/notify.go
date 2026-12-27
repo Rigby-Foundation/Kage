@@ -23,10 +23,10 @@ type notifyText struct{ dropped, droppedBody, reconnected string }
 // notifyTexts are the notifications in each language the UI offers. Like the
 // tray menu, they are shown by Go, outside the webview's translations.
 var notifyTexts = map[string]notifyText{
-	"sr": {"Веза је изгубљена", "Какица се поново повезује.", "Веза је обновљена"},
 	"en": {"Connection lost", "Kage is reconnecting.", "Reconnected"},
 	"ru": {"Соединение потеряно", "Kage переподключается.", "Подключение восстановлено"},
 	"uk": {"З'єднання втрачено", "Kage перепідключається.", "Підключення відновлено"},
+	"sr": {"Веза је изгубљена", "Kage се поново повезује.", "Веза је обновљена"},
 	"zh": {"连接已断开", "Kage 正在重新连接。", "已重新连接"},
 	"ja": {"接続が切れました", "Kage が再接続しています。", "再接続しました"},
 	"fa": {"اتصال قطع شد", "Kage در حال اتصال دوباره است.", "دوباره متصل شد"},
