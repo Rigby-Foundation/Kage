@@ -2,4 +2,6 @@
 
 package core
 
-func preparePlatform(config []byte) ([]byte, func(), error) { return config, func() {}, nil }
+func preparePlatform(config []byte, _ LogSink) ([]byte, func(), error) {
+	return config, func() {}, nil
+}

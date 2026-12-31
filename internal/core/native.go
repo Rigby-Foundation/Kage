@@ -33,7 +33,7 @@ func (i *Instance) StartConfigured(config []byte, script string, rules int, asse
 	if err != nil {
 		return err
 	}
-	config, cleanup, err := preparePlatform(config)
+	config, cleanup, err := preparePlatform(config, sink)
 	if err != nil {
 		return err
 	}

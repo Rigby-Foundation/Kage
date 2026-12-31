@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"sync"
@@ -30,53 +31,23 @@ var (
 
 // preparePlatform replaces Xray's built-in Windows autoOutboundsInterface with
 // Kage's own metric-aware, dual-family, leak-free dialer controller.
-func preparePlatform(config []byte) ([]byte, func(), error) {
+func preparePlatform(config []byte, sink LogSink) ([]byte, func(), error) {
 	var root map[string]any
 	if err := json.Unmarshal(config, &root); err != nil {
 		return nil, nil, err
 	}
-	inbounds, _ := root["inbounds"].([]any)
-	tunName := tunAdapterName
-	var route4, route6 bool
-	foundDesktopTUN := false
 
-	for _, entry := range inbounds {
-		inbound, _ := entry.(map[string]any)
-		if inbound["protocol"] != "tun" {
-			continue
-		}
-		settings, _ := inbound["settings"].(map[string]any)
-		if settings == nil {
-			continue
-		}
-		rawRoutes, desktop := settings["autoSystemRoutingTable"]
-		if !desktop {
-			continue
-		}
-		foundDesktopTUN = true
-		if name, ok := settings["name"].(string); ok && strings.TrimSpace(name) != "" {
-			tunName = name
-		}
-		if list, ok := rawRoutes.([]any); ok {
-			for _, item := range list {
-				if cidr, ok := item.(string); ok {
-					if prefix, err := netip.ParsePrefix(cidr); err == nil {
-						if prefix.Addr().Is4() {
-							route4 = true
-						} else {
-							route6 = true
-						}
-					}
-				}
-			}
-		}
-		// Hand outbound socket binding to our controller so Xray's TUN does not
-		// register its leaking controller or mis-select Wi-Fi / virtual NICs.
-		delete(settings, "autoOutboundsInterface")
-	}
-	if !foundDesktopTUN {
+	// Probe whether this config has a desktop TUN and determine its name first.
+	tunName, hasDesktopTUN := detectWindowsTUNName(root)
+	if !hasDesktopTUN {
 		return config, func() {}, nil
 	}
+
+	// Inspect the host's active IPv4/IPv6 interfaces before shaping the TUN
+	// config so IPv6 is only advertised on Wintun when the host actually has a
+	// global IPv6 route.
+	initial := snapshotWindowsOutbound(tunName, windowsOutboundPlan{})
+	_, route4, route6, _ := applyWindowsTUNConfig(root, initial.DefaultV6 != 0)
 
 	var families []winipcfg.AddressFamily
 	if route4 {
@@ -86,7 +57,7 @@ func preparePlatform(config []byte) ([]byte, func(), error) {
 		families = append(families, windows.AF_INET6)
 	}
 
-	manager, err := newWindowsOutboundManager(tunName, families)
+	manager, err := newWindowsOutboundManager(tunName, families, initial, sink)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -98,6 +69,28 @@ func preparePlatform(config []byte) ([]byte, func(), error) {
 	return data, manager.close, nil
 }
 
+func detectWindowsTUNName(root map[string]any) (string, bool) {
+	inbounds, _ := root["inbounds"].([]any)
+	for _, entry := range inbounds {
+		inbound, _ := entry.(map[string]any)
+		if inbound["protocol"] != "tun" {
+			continue
+		}
+		settings, _ := inbound["settings"].(map[string]any)
+		if settings == nil {
+			continue
+		}
+		if _, desktop := settings["autoSystemRoutingTable"]; !desktop {
+			continue
+		}
+		if name, ok := settings["name"].(string); ok && strings.TrimSpace(name) != "" {
+			return name, true
+		}
+		return tunAdapterName, true
+	}
+	return "", false
+}
+
 type weakHostKey struct {
 	luid   winipcfg.LUID
 	family winipcfg.AddressFamily
@@ -106,22 +99,35 @@ type weakHostKey struct {
 type windowsOutboundManager struct {
 	tunName  string
 	families []winipcfg.AddressFamily
+	sink     LogSink
 
 	mu          sync.RWMutex
 	plan        windowsOutboundPlan
 	turnedOff   map[weakHostKey]bool
+	warnedFwd   map[weakHostKey]bool
 	closed      bool
 	routeChange *winipcfg.RouteChangeCallback
 	ifaceChange *winipcfg.InterfaceChangeCallback
 }
 
-func newWindowsOutboundManager(tunName string, families []winipcfg.AddressFamily) (*windowsOutboundManager, error) {
+func newWindowsOutboundManager(
+	tunName string,
+	families []winipcfg.AddressFamily,
+	initial windowsOutboundPlan,
+	sink LogSink,
+) (*windowsOutboundManager, error) {
 	m := &windowsOutboundManager{
 		tunName:   tunName,
 		families:  families,
+		sink:      sink,
+		plan:      initial,
 		turnedOff: map[weakHostKey]bool{},
+		warnedFwd: map[weakHostKey]bool{},
 	}
-	m.refresh()
+	m.mu.Lock()
+	m.syncWeakHostLocked(initial)
+	m.mu.Unlock()
+	m.logPlan("Windows outbound", initial)
 
 	registerWinControllerOnce.Do(func() {
 		_ = internet.RegisterDialerController(func(network, address string, c syscall.RawConn) error {
@@ -145,6 +151,24 @@ func newWindowsOutboundManager(tunName string, families []winipcfg.AddressFamily
 		m.ifaceChange = cbi
 	}
 	return m, nil
+}
+
+func (m *windowsOutboundManager) log(level, message string) {
+	if m.sink != nil {
+		m.sink(level, message)
+	}
+}
+
+func (m *windowsOutboundManager) logPlan(prefix string, plan windowsOutboundPlan) {
+	v4 := "none"
+	if plan.DefaultV4 != 0 {
+		v4 = fmt.Sprintf("%s (#%d)", plan.DefaultV4Name, plan.DefaultV4)
+	}
+	v6 := "none (IPv4-only TUN)"
+	if plan.DefaultV6 != 0 {
+		v6 = fmt.Sprintf("%s (#%d)", plan.DefaultV6Name, plan.DefaultV6)
+	}
+	m.log("info", fmt.Sprintf("[tun] %s: IPv4=%s, IPv6=%s", prefix, v4, v6))
 }
 
 func (m *windowsOutboundManager) close() {
@@ -178,9 +202,49 @@ func (m *windowsOutboundManager) refresh() {
 	prev := m.plan
 	m.mu.Unlock()
 
+	next := snapshotWindowsOutbound(m.tunName, prev)
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	changed := next.DefaultV4 != prev.DefaultV4 || next.DefaultV6 != prev.DefaultV6
+	m.plan = next
+	m.syncWeakHostLocked(next)
+	m.mu.Unlock()
+
+	if changed {
+		m.logPlan("Windows outbound updated", next)
+	}
+}
+
+func snapshotWindowsOutbound(tunName string, prev windowsOutboundPlan) windowsOutboundPlan {
 	table, err := winipcfg.GetIPForwardTable2(windows.AF_UNSPEC)
 	if err != nil {
-		return
+		return prev
+	}
+
+	usableV4 := map[winipcfg.LUID]bool{}
+	globalV6 := map[winipcfg.LUID]bool{}
+	hasAddrTable := false
+	if addrs, err := winipcfg.GetUnicastIPAddressTable(windows.AF_UNSPEC); err == nil {
+		hasAddrTable = true
+		for i := range addrs {
+			row := &addrs[i]
+			if row.SkipAsSource || (row.DadState != winipcfg.DadStatePreferred && row.DadState != winipcfg.DadStateDeprecated) {
+				continue
+			}
+			addr := row.Address.Addr().Unmap()
+			if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+				continue
+			}
+			if addr.Is4() {
+				usableV4[row.InterfaceLUID] = true
+			} else if addr.IsGlobalUnicast() && !addr.IsPrivate() {
+				globalV6[row.InterfaceLUID] = true
+			}
+		}
 	}
 
 	type cachedIface struct {
@@ -238,6 +302,15 @@ func (m *windowsOutboundManager) refresh() {
 			}
 			ifaceMetric = info.metric6
 		}
+		nextHop := row.NextHop.Addr().Unmap()
+		hasGateway := nextHop.IsValid() && !nextHop.IsUnspecified()
+
+		hasV4 := info.has4
+		hasV6 := info.has6
+		if hasAddrTable {
+			hasV4 = usableV4[row.InterfaceLUID]
+			hasV6 = globalV6[row.InterfaceLUID]
+		}
 		candidates = append(candidates, windowsRouteCandidate{
 			Prefix:      prefix,
 			IfaceIndex:  row.InterfaceIndex,
@@ -247,40 +320,40 @@ func (m *windowsOutboundManager) refresh() {
 			IfType:      info.ifType,
 			OperUp:      info.operUp,
 			TotalMetric: row.Metric + ifaceMetric,
+			HasGateway:  hasGateway,
+			HasUsableV4: hasV4,
+			HasGlobalV6: hasV6,
 		})
 	}
 
-	next := selectWindowsOutbound(candidates, m.tunName, prev, upIndices)
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return
-	}
-	m.plan = next
-	m.syncWeakHostLocked(next)
+	return selectWindowsOutbound(candidates, tunName, prev, upIndices)
 }
 
 func (m *windowsOutboundManager) syncWeakHostLocked(plan windowsOutboundPlan) {
-	desired := map[weakHostKey]bool{}
+	desired := map[weakHostKey]string{}
 	for _, family := range m.families {
 		var luid winipcfg.LUID
+		var name string
 		if family == windows.AF_INET {
-			luid = winipcfg.LUID(plan.DefaultV4LUID)
+			luid, name = winipcfg.LUID(plan.DefaultV4LUID), plan.DefaultV4Name
 		} else {
-			luid = winipcfg.LUID(plan.DefaultV6LUID)
+			luid, name = winipcfg.LUID(plan.DefaultV6LUID), plan.DefaultV6Name
 		}
 		if luid != 0 {
-			desired[weakHostKey{luid: luid, family: family}] = true
+			desired[weakHostKey{luid: luid, family: family}] = name
 		}
 	}
 	m.restoreWeakHostLocked(desired)
-	for key := range desired {
-		if m.turnedOff[key] {
+	for key, name := range desired {
+		row, err := key.luid.IPInterface(key.family)
+		if err != nil {
 			continue
 		}
-		row, err := key.luid.IPInterface(key.family)
-		if err != nil || !row.WeakHostSend {
+		if row.ForwardingEnabled && !m.warnedFwd[key] {
+			m.warnedFwd[key] = true
+			m.log("warn", fmt.Sprintf("[tun] IP forwarding is enabled on %s (Mobile Hotspot / ICS); Windows may route direct connections back into TUN", name))
+		}
+		if m.turnedOff[key] || !row.WeakHostSend {
 			continue
 		}
 		row.WeakHostSend = false
@@ -289,14 +362,18 @@ func (m *windowsOutboundManager) syncWeakHostLocked(plan windowsOutboundPlan) {
 		}
 		if err := row.Set(); err == nil {
 			m.turnedOff[key] = true
+		} else {
+			m.log("warn", fmt.Sprintf("[tun] unable to turn weak host send off on %s: %v", name, err))
 		}
 	}
 }
 
-func (m *windowsOutboundManager) restoreWeakHostLocked(keep map[weakHostKey]bool) {
+func (m *windowsOutboundManager) restoreWeakHostLocked(keep map[weakHostKey]string) {
 	for key := range m.turnedOff {
-		if keep != nil && keep[key] {
-			continue
+		if keep != nil {
+			if _, ok := keep[key]; ok {
+				continue
+			}
 		}
 		if row, err := key.luid.IPInterface(key.family); err == nil {
 			row.WeakHostSend = true

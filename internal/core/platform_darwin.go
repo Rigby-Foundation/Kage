@@ -13,7 +13,7 @@ import (
 // macOS leaves system DNS to the host. Route its existing resolver addresses
 // into the TUN as well, including LAN resolvers whose /24 would otherwise win
 // over the VPN's default routes. Xray owns and removes these routes on Close.
-func preparePlatform(config []byte) ([]byte, func(), error) {
+func preparePlatform(config []byte, _ LogSink) ([]byte, func(), error) {
 	var root map[string]any
 	if err := json.Unmarshal(config, &root); err != nil {
 		return nil, nil, err
